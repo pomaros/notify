@@ -47,6 +47,14 @@
 //! [`Flag::Rescan`](crate::event::Flag::Rescan).
 //!
 //! Symbolic links are reported, never followed.
+//!
+//! # Program exit
+//!
+//! Dropping the watcher ends every request. A program that ends without
+//! dropping it is covered too: the C library cancels the threads still
+//! running at exit, which signals `SIGBREAKF_CTRL_C`, and the watcher thread
+//! ends its requests before it stops. A request left registered would keep
+//! its handler slot and receive messages until the next boot.
 
 mod engine;
 
@@ -74,6 +82,7 @@ mod watcher {
         fn notify_aros_close(port: *mut c_void);
         fn notify_aros_wake(port: *mut c_void);
         fn notify_aros_wait(port: *mut c_void) -> u32;
+        fn notify_aros_delay(ticks: u32);
         fn notify_aros_start(
             port: *mut c_void,
             name: *const c_char,
@@ -109,11 +118,14 @@ mod watcher {
 
     const MESSAGES: u32 = 1;
     const WAKE: u32 = 2;
+    const STOP: u32 = 4;
     const PATH: u32 = 1;
     const RESCAN: u32 = 2;
 
-    /// How long a burst of notifications is gathered before it is read.
-    const GATHER: Duration = Duration::from_millis(20);
+    /// How long a burst of notifications is gathered before it is read, in
+    /// DOS ticks (1/50 s). The thread sleeps with `Delay()`, which is not a
+    /// cancellation point (see `run`).
+    const GATHER_TICKS: u32 = 1;
     /// The longest a burst delays its events.
     const GATHER_LIMIT: Duration = Duration::from_millis(200);
     /// How long an ended request's memory is kept for a late reply.
@@ -324,18 +336,33 @@ mod watcher {
         Shutdown,
     }
 
+    #[derive(Default)]
+    struct Queue {
+        commands: Vec<Command>,
+        /// The thread has ended and its port is gone.
+        stopped: bool,
+    }
+
     struct Shared {
         port: Port,
-        commands: Mutex<Vec<Command>>,
+        queue: Mutex<Queue>,
     }
 
     impl Shared {
+        fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+            self.queue.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Queues a command and wakes the thread. Once it has stopped the
+        /// command is dropped, which fails the request waiting on it.
         fn send(&self, command: Command) {
-            self.commands
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(command);
-            unsafe { notify_aros_wake(self.port.0) };
+            let mut queue = self.queue();
+            if !queue.stopped {
+                queue.commands.push(command);
+                // Under the lock: the thread closes its port only after
+                // marking itself stopped under the same lock.
+                unsafe { notify_aros_wake(self.port.0) };
+            }
         }
     }
 
@@ -351,13 +378,21 @@ mod watcher {
         }
     }
 
+    /// The watcher thread. It ends on `Shutdown` (the watcher dropped) or on
+    /// `SIGBREAKF_CTRL_C`: when a program ends without dropping its watcher,
+    /// the C library cancels the threads still running, and one that does
+    /// not end would be parked with its requests still registered, holding
+    /// handler slots and receiving messages until the next boot. Nothing
+    /// before the requests are ended is a cancellation point.
     fn run(shared: Arc<Shared>, mut engine: Engine<ArosDos>) {
         let mut batch = Vec::new();
         'serve: loop {
             let got = unsafe { notify_aros_wait(shared.port.0) };
+            if got & STOP != 0 {
+                break 'serve;
+            }
             if got & WAKE != 0 {
-                let commands =
-                    std::mem::take(&mut *shared.commands.lock().unwrap_or_else(|e| e.into_inner()));
+                let commands = std::mem::take(&mut shared.queue().commands);
                 for command in commands {
                     match command {
                         Command::Watch(user, abs, recursive, reply) => {
@@ -375,7 +410,7 @@ mod watcher {
                 // messages; read once it pauses, or after GATHER_LIMIT.
                 let started = Instant::now();
                 loop {
-                    thread::sleep(GATHER);
+                    unsafe { notify_aros_delay(GATHER_TICKS) };
                     if engine.dos_mut().drain(&mut batch) == 0 || started.elapsed() >= GATHER_LIMIT
                     {
                         break;
@@ -388,11 +423,17 @@ mod watcher {
         engine.clear();
         let mut late = Vec::new();
         engine.dos_mut().drain(&mut late);
-        thread::sleep(Duration::from_millis(50));
+        // Let the handlers take the last replies back before the requests go.
+        unsafe { notify_aros_delay(3) };
         engine.dos_mut().reap(true);
-        let port = shared.port;
         drop(engine);
-        unsafe { notify_aros_close(port.0) };
+        let pending = {
+            let mut queue = shared.queue();
+            queue.stopped = true;
+            std::mem::take(&mut queue.commands)
+        };
+        drop(pending);
+        unsafe { notify_aros_close(shared.port.0) };
     }
 
     impl ArosWatcher {
@@ -447,7 +488,7 @@ mod watcher {
             };
             let shared = Arc::new(Shared {
                 port,
-                commands: Mutex::new(Vec::new()),
+                queue: Mutex::new(Queue::default()),
             });
             let _ = start.send(shared.clone());
             Ok(Self {
