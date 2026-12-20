@@ -49,6 +49,9 @@ struct notify_aros_port {
 /* Wait() result bits. */
 #define NOTIFY_AROS_MESSAGES 1u
 #define NOTIFY_AROS_WAKE 2u
+/* SIGBREAKF_CTRL_C: pthread_cancel(), which the C library's exit sends to
+ * every thread still running. */
+#define NOTIFY_AROS_STOP 4u
 
 /* notify_aros_next() kinds. */
 #define NOTIFY_AROS_CHANGED 0u
@@ -112,9 +115,17 @@ uint32_t notify_aros_wait(void *handle)
 {
     struct notify_aros_port *self = handle;
     ULONG port = 1UL << self->port->mp_SigBit;
-    ULONG got = Wait(port | self->wake);
+    ULONG got = Wait(port | self->wake | SIGBREAKF_CTRL_C);
     return ((got & port) ? NOTIFY_AROS_MESSAGES : 0) |
-        ((got & self->wake) ? NOTIFY_AROS_WAKE : 0);
+        ((got & self->wake) ? NOTIFY_AROS_WAKE : 0) |
+        ((got & SIGBREAKF_CTRL_C) ? NOTIFY_AROS_STOP : 0);
+}
+
+/* Sleeps without reaching a pthread cancellation point: a watcher cancelled
+ * at program exit must first end its requests. */
+void notify_aros_delay(uint32_t ticks)
+{
+    Delay(ticks);
 }
 
 /* A NotifyRequest and its name in one public allocation: the handler reads
