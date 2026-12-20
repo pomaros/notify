@@ -200,6 +200,8 @@ pub use null::NullWatcher;
 pub use poll::PollWatcher;
 #[cfg(target_os = "windows")]
 pub use windows::ReadDirectoryChangesWatcher;
+#[cfg(target_os = "aros")]
+pub use crate::aros::ArosWatcher;
 
 #[cfg(all(target_os = "macos", not(feature = "macos_kqueue")))]
 pub mod fsevent;
@@ -216,6 +218,10 @@ pub mod inotify;
 pub mod kqueue;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "aros")]
+pub mod aros;
+#[cfg(all(test, not(target_os = "aros")))]
+mod aros;
 
 pub mod null;
 pub mod poll;
@@ -291,6 +297,8 @@ pub enum WatcherKind {
     ReadDirectoryChangesWatcher,
     /// Fake watcher for testing
     NullWatcher,
+    /// AROS DOS notification backend (StartNotify)
+    DosNotify,
 }
 
 /// Providing methods for adding and removing paths to watch.
@@ -420,7 +428,11 @@ pub type RecommendedWatcher = ReadDirectoryChangesWatcher;
 ))]
 pub type RecommendedWatcher = KqueueWatcher;
 /// The recommended [`Watcher`] implementation for the current platform
+#[cfg(target_os = "aros")]
+pub type RecommendedWatcher = ArosWatcher;
+/// The recommended [`Watcher`] implementation for the current platform
 #[cfg(not(any(
+    target_os = "aros",
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
